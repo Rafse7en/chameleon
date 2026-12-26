@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Chameleon Engine v2.1.1 - experimental image perturbations and metadata removal.
+Chameleon Engine v2.2.0 - experimental image perturbations and metadata removal.
 
 This pipeline adds random/structured noise and optional geometric distortion.
 It does not optimize a loss against a recognition or generative model. Its
@@ -18,6 +18,9 @@ import os
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 os.environ.setdefault("OPENCV_DNN_LOG_LEVEL", "ERROR")
 import argparse
+import hashlib
+import json
+import tempfile
 import urllib.request
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict
@@ -32,7 +35,7 @@ except Exception:
     pass
 
 
-ENGINE_VERSION = "2.1.1"
+ENGINE_VERSION = "2.2.0"
 
 # ----------------------------------------------------------------------------
 # Modes
@@ -65,6 +68,9 @@ YUNET_URLS = [
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
     "https://github.com/opencv/opencv_zoo/raw/master/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
 ]
+YUNET_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+MAX_PIXELS = 100_000_000  # decompression-bomb guard
+SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}
 
 
 # ----------------------------------------------------------------------------
@@ -73,6 +79,11 @@ YUNET_URLS = [
 def load_image(path: str) -> np.ndarray:
     """Load image as BGR uint8, honoring EXIF orientation (cv2 ignores it)."""
     pil = Image.open(path)
+    if pil.format not in SUPPORTED_FORMATS:
+        raise ValueError(f"Unsupported image format: {pil.format}")
+    if pil.width * pil.height > MAX_PIXELS:
+        raise ValueError(f"Image too large: {pil.width}x{pil.height} exceeds {MAX_PIXELS} pixels")
+    pil.load()
     try:
         pil = ImageOps.exif_transpose(pil)
     except Exception:
@@ -108,6 +119,10 @@ def save_processed_scrubbed(img_bgr: np.ndarray, output_path: str, quality: int 
         raise ValueError(f"Unsupported image shape: {img_bgr.shape}")
 
     save_kwargs = {"optimize": True}
+    _fd, _tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(output_path)),
+                                 suffix=ext or ".img")
+    os.close(_fd)
+    _target, output_path = output_path, _tmp
     if ext in (".jpg", ".jpeg"):
         save_kwargs.update({"quality": int(quality)})
         pil_img.save(output_path, **save_kwargs)  # no exif= => no EXIF
@@ -117,9 +132,7 @@ def save_processed_scrubbed(img_bgr: np.ndarray, output_path: str, quality: int 
         if ext == ".webp":
             save_kwargs.update({"quality": int(quality)})
         pil_img.save(output_path, **save_kwargs)
-    else:
-        save_kwargs.update({"quality": int(quality)})
-        pil_img.save(output_path, **save_kwargs)
+    os.replace(output_path, _target)  # atomic: never leave a partial file
 
 
 def scrub_metadata(input_path: str, output_path: str) -> None:
@@ -171,7 +184,13 @@ def ensure_yunet_model() -> Optional[str]:
     for url in YUNET_URLS:
         try:
             print(f"    [yunet] downloading face model (~300KB)...")
-            urllib.request.urlretrieve(url, str(dest))
+            with urllib.request.urlopen(url, timeout=30) as resp, open(dest, "wb") as fh:
+                fh.write(resp.read())
+            digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+            if digest != YUNET_SHA256:
+                dest.unlink(missing_ok=True)
+                print("    [yunet] model hash mismatch, discarding download.")
+                continue
             if dest.stat().st_size > 100_000:
                 print(f"    [yunet] saved to {dest.name}")
                 return str(dest)
@@ -838,6 +857,8 @@ def process_image(input_path: str, output_path: str,
         raise ValueError(f"Unknown mode: {mode}")
     if not 1 <= quality <= 100:
         raise ValueError("Quality must be between 1 and 100")
+    if not seed:
+        seed = int.from_bytes(hashlib.sha256(Path(input_path).read_bytes()).digest()[:4], "little")
     print("[NOTICE] Experimental perturbations; anti-training protection is unverified.")
     print(f"[1/6] Loading image: {input_path}")
     img_orig = load_image(input_path)
@@ -1016,6 +1037,8 @@ Legacy flags --spectral/--pgd/--epsilon still work: they scale the preset.
                              "score changes (VISIBLE distortion; no training guarantee)")
     parser.add_argument("--no-adaptive", action="store_true",
                         help="Deprecated (adaptive is already off by default)")
+    parser.add_argument("--report", default=None,
+                        help="Write a JSON run report to this path")
     parser.add_argument("--target-score", type=float, default=0.5,
                         help="With --adaptive: push YuNet score below this (0.3-0.7)")
     # legacy
@@ -1038,6 +1061,8 @@ Legacy flags --spectral/--pgd/--epsilon still work: they scale the preset.
                            verify=args.verify, seed=args.seed,
                            adaptive=args.adaptive,
                            target_score=args.target_score)
+    if args.report:
+        Path(args.report).write_text(json.dumps(result, indent=2, default=str))
     if result["success"]:
         print("\nImage processing complete. Training protection: UNVERIFIED.")
         print(f"  Input:  {result['input_path']}")

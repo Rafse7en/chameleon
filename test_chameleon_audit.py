@@ -76,3 +76,22 @@ class AuditTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HardeningTests(unittest.TestCase):
+    def test_rejects_unsupported_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "x.gif"
+            Image.new("RGB", (8, 8)).save(p, format="GIF")
+            with self.assertRaises(ValueError):
+                e.load_image(str(p))
+
+    def test_atomic_save_leaves_no_temp(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "out.png"
+            e.save_processed_scrubbed(np.zeros((8, 8, 3), np.uint8), str(out))
+            self.assertTrue(out.exists())
+            self.assertEqual([f.name for f in Path(td).iterdir()], ["out.png"])
+
+    def test_model_hash_pinned(self):
+        self.assertEqual(len(e.YUNET_SHA256), 64)
