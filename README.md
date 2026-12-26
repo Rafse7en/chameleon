@@ -51,4 +51,4 @@ MIT. See [LICENSE](LICENSE). Third-party software and model weights keep their o
 
 Built by CyberSage Technologies. https://cybersalazar.com
 
-*Disclosure: Chameleon is experimental. Efficacy can vary and we do not guarantee 100% efficacy.*
+*Chameleon is experimental software. Results vary by image and model, and no protection method is absolute.*
